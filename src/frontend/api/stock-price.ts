@@ -44,11 +44,21 @@ async function fetchNextApiPrice(
       equityResponse?: Array<{
         orderBook?: { lastPrice?: number };
         tradeInfo?: { lastPrice?: number };
+        metaData?: { closePrice?: number; previousClose?: number };
+        lastUpdateTime?: string;
       }>;
     };
     const item = data?.equityResponse?.[0];
-    const price = item?.orderBook?.lastPrice ?? item?.tradeInfo?.lastPrice;
-    return typeof price === "number" && price > 0 ? price : null;
+    // Priority: closePrice, then last traded price (first value > 0 wins)
+    const price = [
+      item?.metaData?.closePrice,
+      item?.orderBook?.lastPrice,
+      item?.tradeInfo?.lastPrice,
+    ].find((v): v is number => typeof v === "number" && v > 0);
+    trace.push(
+      `nextapi-${series}: last=${price} close=${item?.metaData?.closePrice} prevClose=${item?.metaData?.previousClose} asOf=${item?.lastUpdateTime}`,
+    );
+    return price ?? null;
   } catch (e) {
     trace.push(`nextapi-${series}:error ${(e as Error).message}`);
     return null;
@@ -208,6 +218,7 @@ export default async function handler(
   const debug  = url.searchParams.get("debug") === "1";
 
   res.setHeader("Content-Type", "application/json");
+  res.setHeader("Cache-Control", "no-store");
 
   if (price === null) {
     res.statusCode = 404;
@@ -221,5 +232,7 @@ export default async function handler(
   }
 
   res.statusCode = 200;
-  res.end(JSON.stringify({ price, symbol, exchange: "NSE" }));
+  res.end(
+    JSON.stringify({ price, symbol, exchange: "NSE", ...(debug ? { trace } : {}) }),
+  );
 }
