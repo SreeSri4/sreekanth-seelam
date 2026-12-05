@@ -35,6 +35,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Wallet,
   TrendingUp,
   X,
 } from "lucide-react";
@@ -55,6 +56,7 @@ interface FundGroup {
   totalInvested: number;
   currentValue: number;
   xirr: number;
+  redeemed: number;
   holdings: MutualFundHolding[];
 }
 
@@ -70,7 +72,7 @@ type SortDir = "asc" | "desc";
 
 // ─── Group By Scheme ──────────────────────────────────────────────────────
 
-function groupByScheme(holdings: MutualFundHolding[]): FundGroup[] {
+function groupByScheme(holdings: MutualFundHolding[], redeemedByName: Map<string, number>): FundGroup[] {
   const map = new Map<string, MutualFundHolding[]>();
   for (const h of holdings) {
     const existing = map.get(h.schemeCode) ?? [];
@@ -103,7 +105,7 @@ function groupByScheme(holdings: MutualFundHolding[]): FundGroup[] {
       xirr = Number.isFinite(raw) && !Number.isNaN(raw) ? raw : 0;
     } catch { xirr = 0; }
 
-    groups.push({ schemeCode, schemeName: list[0].schemeName, currentNAV, totalUnits, avgNAV, totalInvested, currentValue, xirr, holdings: sortedByDate });
+    groups.push({ schemeCode, schemeName: list[0].schemeName, currentNAV, totalUnits, avgNAV, totalInvested, currentValue, xirr, redeemed: redeemedByName.get(list[0].schemeName) ?? 0, holdings: sortedByDate });
   }
 
   return groups;
@@ -294,14 +296,141 @@ function FundModal({ open, onClose, editData, addSipData }: FundModalProps) {
   );
 }
 
+// ─── Redeem Modal ─────────────────────────────────────────────────────────
+
+interface RedeemModalProps {
+  group: FundGroup | null;
+  onClose: () => void;
+}
+
+function RedeemModal({ group, onClose }: RedeemModalProps) {
+  const { updateMutualFund, deleteMutualFund, addTransaction } = usePortfolio();
+  const [units, setUnits]   = useState("");
+  const [amount, setAmount] = useState("");
+  const [nav, setNav]       = useState("");
+  const [date, setDate]     = useState(todayStr());
+
+  useEffect(() => {
+    if (!group) return;
+    setUnits("");
+    setAmount("");
+    setNav(group.currentNAV.toFixed(4));
+    setDate(todayStr());
+  }, [group]);
+
+  if (!group) return null;
+
+  const navNum   = Number.parseFloat(nav);
+  const unitsNum = Number.parseFloat(units);
+  const proceeds = Number.isFinite(unitsNum) && Number.isFinite(navNum) ? unitsNum * navNum : 0;
+
+  function onUnitsChange(v: string) {
+    setUnits(v);
+    const u = Number.parseFloat(v);
+    setAmount(Number.isFinite(u) && Number.isFinite(navNum) ? (u * navNum).toFixed(2) : "");
+  }
+  function onAmountChange(v: string) {
+    setAmount(v);
+    const a = Number.parseFloat(v);
+    setUnits(Number.isFinite(a) && navNum > 0 ? (a / navNum).toFixed(3) : "");
+  }
+  function redeemAll() {
+    if (!group) return;
+    onUnitsChange(group.totalUnits.toFixed(3));
+  }
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!group) return;
+    if (!Number.isFinite(unitsNum) || unitsNum <= 0 || !Number.isFinite(navNum) || navNum <= 0) {
+      toast.error("Enter valid units and NAV.");
+      return;
+    }
+    // tolerate 3-decimal rounding from the "Max" button
+    if (unitsNum > group.totalUnits + 0.0005) {
+      toast.error(`You hold only ${group.totalUnits.toFixed(3)} units.`);
+      return;
+    }
+
+    // FIFO: redeem from the oldest purchase lots first
+    let remaining = Math.min(unitsNum, group.totalUnits);
+    let costBasis = 0;
+    for (const lot of group.holdings) {            // already sorted by purchaseDate asc
+      if (remaining <= 1e-9) break;
+      const take = Math.min(lot.units, remaining);
+      costBasis += take * lot.purchaseNAV;
+      remaining -= take;
+      if (lot.units - take <= 0.0005) deleteMutualFund(lot.id);
+      else updateMutualFund(lot.id, { units: lot.units - take });
+    }
+
+    const realised = proceeds - costBasis;
+    addTransaction({
+      assetType: "mutualfund",
+      assetName: group.schemeName,
+      transactionType: "sell",
+      quantity: unitsNum,
+      price: navNum,
+      date,
+      notes: `Redeemed ${formatINR(proceeds)} (realised ${formatINRWithSign(realised)})`,
+    });
+    toast.success(`Redeemed ${formatINR(proceeds)} from ${group.schemeName}.`);
+    onClose();
+  }
+
+  return (
+    <Dialog open={!!group} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="bg-card border-border text-foreground sm:max-w-md" data-ocid="mf.redeem.dialog">
+        <DialogHeader>
+          <DialogTitle className="font-display text-lg">Redeem – {group.schemeName}</DialogTitle>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <p className="text-xs text-muted-foreground">
+            Available: {group.totalUnits.toFixed(3)} units · {formatINR(group.currentValue)}. Oldest lots are redeemed first.
+          </p>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="redeem-units">Units</Label>
+                <button type="button" onClick={redeemAll} className="text-xs text-primary hover:underline">All</button>
+              </div>
+              <Input id="redeem-units" data-ocid="mf.redeem.units.input" type="number" step="0.001" className="bg-background border-border" value={units} onChange={(e) => onUnitsChange(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="redeem-amount">Amount (₹)</Label>
+              <Input id="redeem-amount" data-ocid="mf.redeem.amount.input" type="number" step="0.01" className="bg-background border-border" value={amount} onChange={(e) => onAmountChange(e.target.value)} />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="redeem-nav">NAV (₹)</Label>
+              <Input id="redeem-nav" type="number" step="0.0001" className="bg-background border-border" value={nav}
+                onChange={(e) => { setNav(e.target.value); const u = Number.parseFloat(units); const n = Number.parseFloat(e.target.value); if (Number.isFinite(u) && Number.isFinite(n)) setAmount((u * n).toFixed(2)); }} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="redeem-date">Redemption Date</Label>
+              <Input id="redeem-date" type="date" max={todayStr()} className="bg-background border-border" value={date} onChange={(e) => setDate(e.target.value)} />
+            </div>
+          </div>
+          <DialogFooter className="gap-2">
+            <Button type="button" variant="outline" onClick={onClose} className="border-border">Cancel</Button>
+            <Button type="submit" data-ocid="mf.redeem.submit_button" className="bg-primary text-primary-foreground">Redeem</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ─── Mutual Funds Page ────────────────────────────────────────────────────
 
 export default function MutualFunds() {
-  const { mutualFunds, deleteMutualFund, isRefreshingMF, refreshMFPrices, totals } = usePortfolio();
+  const { mutualFunds, transactions, deleteMutualFund, isRefreshingMF, refreshMFPrices, totals } = usePortfolio();
 
   const [modalOpen, setModalOpen]     = useState(false);
   const [editTarget, setEditTarget]   = useState<MutualFundHolding | null>(null);
   const [addSipTarget, setAddSipTarget] = useState<{ schemeCode: string; schemeName: string } | null>(null);
+  const [redeemTarget, setRedeemTarget] = useState<FundGroup | null>(null);
   const [sortField, setSortField]     = useState<SortField>("currentValue");
   const [sortDir, setSortDir]         = useState<SortDir>("desc");
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
@@ -333,7 +462,17 @@ export default function MutualFunds() {
     }
   }
 
-  const groups = groupByScheme(mutualFunds);
+  // Redeemed proceeds are tracked via MF sell transactions — kept OUT of portfolio value/invested/XIRR.
+  const redeemedByName = new Map<string, number>();
+  let totalRedeemed = 0;
+  for (const t of transactions) {
+    if (t.assetType !== "mutualfund" || t.transactionType !== "sell") continue;
+    const amt = t.quantity * t.price;
+    totalRedeemed += amt;
+    redeemedByName.set(t.assetName, (redeemedByName.get(t.assetName) ?? 0) + amt);
+  }
+
+  const groups = groupByScheme(mutualFunds, redeemedByName);
 
   const sorted = [...groups].sort((a, b) => {
     const gainA    = a.currentValue - a.totalInvested;
@@ -408,12 +547,13 @@ export default function MutualFunds() {
       </div>
 
       {/* ── Summary Strip ───────────────────────────────────────────────── */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
           { label: "Invested",       value: formatINR(totalInvested) },
           { label: "Current Value",  value: formatINR(totalValue) },
           { label: "Total Gain",     value: formatINRWithSign(totalGain),                                         cls: gainLossClass(totalGain) },
           { label: "Portfolio XIRR", value: portfolioXIRR !== 0 ? formatPercent(portfolioXIRR, 1) : "--",         cls: portfolioXIRR !== 0 ? gainLossClass(portfolioXIRR) : undefined },
+          { label: "Redeemed (not in value)", value: formatINR(totalRedeemed), cls: "text-muted-foreground" },
         ].map((s) => (
           <Card key={s.label} className="bg-card border-border">
             <CardContent className="p-4">
@@ -523,7 +663,7 @@ export default function MutualFunds() {
                         </td>
                         <td className="px-3 py-3">
                           <p className="font-semibold text-foreground leading-snug max-w-[220px] truncate">{group.schemeName}</p>
-                          <p className="text-xs text-muted-foreground mt-0.5">{group.schemeCode} · {group.holdings.length} SIP{group.holdings.length !== 1 ? "s" : ""}</p>
+                          <p className="text-xs text-muted-foreground mt-0.5">{group.schemeCode} · {group.holdings.length} SIP{group.holdings.length !== 1 ? "s" : ""}{group.redeemed > 0 && ` · ${formatINR(group.redeemed)} redeemed`}</p>
                         </td>
                         <td className="px-3 py-3 text-right number-tabular font-semibold">₹{group.currentNAV.toFixed(4)}</td>
                         <td className="px-3 py-3 text-right number-tabular text-muted-foreground">{group.totalUnits.toFixed(3)}</td>
@@ -548,6 +688,14 @@ export default function MutualFunds() {
                               onClick={() => { setEditTarget(null); setAddSipTarget({ schemeCode: group.schemeCode, schemeName: group.schemeName }); setModalOpen(true); }}
                             >
                               <Plus className="w-3 h-3" />SIP
+                            </Button>
+                            <Button
+                              data-ocid={`mf.redeem_button.${idx}`}
+                              variant="ghost" size="sm"
+                              className="h-7 px-2 text-xs text-primary hover:bg-primary/10 gap-1"
+                              onClick={() => setRedeemTarget(group)}
+                            >
+                              <Wallet className="w-3 h-3" />Redeem
                             </Button>
                             <Button
                               data-ocid={`mf.group.delete_button.${idx}`}
@@ -607,6 +755,8 @@ export default function MutualFunds() {
           </div>
         )}
       </CollapsibleSection>
+
+      <RedeemModal group={redeemTarget} onClose={() => setRedeemTarget(null)} />
 
       <FundModal
         open={modalOpen}
