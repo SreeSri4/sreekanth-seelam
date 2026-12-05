@@ -472,7 +472,15 @@ export default function MutualFunds() {
     const amt = t.quantity * t.price;
     totalRedeemed += amt;
     const m = /\[cost=(-?[\d.]+)\]/.exec(t.notes ?? "");
-    const realised = m ? amt - Number.parseFloat(m[1]) : null;
+    let realised: number | null = m ? amt - Number.parseFloat(m[1]) : null;
+    if (realised === null) {
+      // Older redemptions: recover realised gain from the "(realised +₹1,234)" text in the note
+      const lm = /realised\s*([+-]?)₹([\d,]+(?:\.\d+)?)(Cr|L)?/.exec(t.notes ?? "");
+      if (lm) {
+        const mult = lm[3] === "Cr" ? 10_000_000 : lm[3] === "L" ? 100_000 : 1;
+        realised = (lm[1] === "-" ? -1 : 1) * Number.parseFloat(lm[2].replace(/,/g, "")) * mult;
+      }
+    }
     if (realised !== null) totalRealised += realised;
     redemptions.push({ id: t.id, date: t.date, fund: t.assetName, units: t.quantity, nav: t.price, amount: amt, realised });
     redeemedByName.set(t.assetName, (redeemedByName.get(t.assetName) ?? 0) + amt);
