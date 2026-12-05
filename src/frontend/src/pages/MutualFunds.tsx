@@ -372,7 +372,7 @@ function RedeemModal({ group, onClose }: RedeemModalProps) {
       quantity: unitsNum,
       price: navNum,
       date,
-      notes: `Redeemed ${formatINR(proceeds)} (realised ${formatINRWithSign(realised)})`,
+      notes: `Redeemed ${formatINR(proceeds)} (realised ${formatINRWithSign(realised)}) [cost=${costBasis.toFixed(2)}]`,
     });
     toast.success(`Redeemed ${formatINR(proceeds)} from ${group.schemeName}.`);
     onClose();
@@ -465,13 +465,20 @@ export default function MutualFunds() {
   // Redeemed proceeds are tracked via MF sell transactions — kept OUT of portfolio value/invested/XIRR.
   const redeemedByName = new Map<string, number>();
   let totalRedeemed = 0;
+  let totalRealised = 0;
+  const redemptions: { id: string; date: string; fund: string; units: number; nav: number; amount: number; realised: number | null }[] = [];
   for (const t of transactions) {
     if (t.assetType !== "mutualfund" || t.transactionType !== "sell") continue;
     const amt = t.quantity * t.price;
     totalRedeemed += amt;
+    const m = /\[cost=(-?[\d.]+)\]/.exec(t.notes ?? "");
+    const realised = m ? amt - Number.parseFloat(m[1]) : null;
+    if (realised !== null) totalRealised += realised;
+    redemptions.push({ id: t.id, date: t.date, fund: t.assetName, units: t.quantity, nav: t.price, amount: amt, realised });
     redeemedByName.set(t.assetName, (redeemedByName.get(t.assetName) ?? 0) + amt);
   }
 
+  redemptions.sort((a, b) => b.date.localeCompare(a.date));
   const groups = groupByScheme(mutualFunds, redeemedByName);
 
   const sorted = [...groups].sort((a, b) => {
@@ -755,6 +762,50 @@ export default function MutualFunds() {
           </div>
         )}
       </CollapsibleSection>
+
+      {/* ── Redemption History (excluded from portfolio value) ───────────── */}
+      {redemptions.length > 0 && (
+        <CollapsibleSection
+          title="Redemption History"
+          subtitle={`${redemptions.length} redemption${redemptions.length !== 1 ? "s" : ""} · not included in portfolio value`}
+          headerRight={
+            <span className="text-xs text-muted-foreground">
+              {formatINR(totalRedeemed)}
+              {" · "}
+              <span className={gainLossClass(totalRealised)}>{formatINRWithSign(totalRealised)} realised</span>
+            </span>
+          }
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="border-b border-border">
+                <tr>
+                  <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wide">Date</th>
+                  <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground uppercase tracking-wide">Fund</th>
+                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground uppercase tracking-wide">Units</th>
+                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground uppercase tracking-wide">NAV</th>
+                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground uppercase tracking-wide">Amount</th>
+                  <th className="px-3 py-2.5 text-right pr-4 text-xs font-semibold text-muted-foreground uppercase tracking-wide">Realised Gain</th>
+                </tr>
+              </thead>
+              <tbody>
+                {redemptions.map((r, i) => (
+                  <tr key={r.id} data-ocid={`mf.redemption.item.${i + 1}`} className="border-b border-border/50 hover:bg-accent/20 transition-colors">
+                    <td className="px-3 py-2.5 text-xs text-muted-foreground whitespace-nowrap">{formatDate(r.date)}</td>
+                    <td className="px-3 py-2.5"><p className="font-medium max-w-[260px] truncate">{r.fund}</p></td>
+                    <td className="px-3 py-2.5 text-right number-tabular text-muted-foreground">{r.units.toFixed(3)}</td>
+                    <td className="px-3 py-2.5 text-right number-tabular text-muted-foreground">₹{r.nav.toFixed(4)}</td>
+                    <td className="px-3 py-2.5 text-right number-tabular font-semibold">{formatINR(r.amount)}</td>
+                    <td className={cn("px-3 py-2.5 pr-4 text-right number-tabular font-medium", r.realised !== null ? gainLossClass(r.realised) : "text-muted-foreground")}>
+                      {r.realised !== null ? formatINRWithSign(r.realised) : "--"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </CollapsibleSection>
+      )}
 
       <RedeemModal group={redeemTarget} onClose={() => setRedeemTarget(null)} />
 
